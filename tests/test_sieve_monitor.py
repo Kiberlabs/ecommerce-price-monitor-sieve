@@ -748,3 +748,29 @@ def test_recent_alerts_int64_bounds_and_wal_16_thread_stress_and_rmtree(tmp_path
     gc.collect()
     shutil.rmtree(leak_dir)
     assert not leak_dir.exists()
+
+
+def test_pareto_tukey_bounds_and_7_field_valuation_contract() -> None:
+    from sieve_monitor.filter_engine import compute_market_valuation, trim_outliers_iqr
+    from sieve_monitor.models import MarketValuation
+
+    assert list(MarketValuation.model_fields) == [
+        "sample_count",
+        "trimmed_count",
+        "median_eur",
+        "fast_sell_p40_eur",
+        "spread_ratio",
+        "liquidity_score",
+        "low_liquidity",
+    ]
+    # iqr == 0 fallback trims extreme high outlier beyond 50% of median
+    assert trim_outliers_iqr([100.0, 100.0, 100.0, 100.0, 999.0]) == [100.0, 100.0, 100.0, 100.0]
+    val_single = compute_market_valuation([50.0, 50.0, 50.0, 50.0, 999.0])
+    assert val_single.sample_count == 5
+    assert val_single.trimmed_count == 4
+    assert val_single.median_eur == 50.0
+    assert val_single.fast_sell_p40_eur == 50.0
+    assert val_single.spread_ratio == 0.0
+
+    one = compute_market_valuation([42.5])
+    assert one.sample_count == 1 and one.trimmed_count == 1 and one.median_eur == 42.5

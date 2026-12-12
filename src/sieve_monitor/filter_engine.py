@@ -1,50 +1,105 @@
 from __future__ import annotations
 
 import math
+from bisect import bisect_left, bisect_right
 from datetime import datetime
 
 from .models import FilterVerdict, MarketValuation, PriceAlert, ProductSnapshot, SieveConfig, _normalize_utc
 from .storage import SnapshotStore
 
+_INF = math.inf
+_NINF = -math.inf
+
 
 def _validate_finite_prices(prices: list[float]) -> list[float]:
+    if not prices:
+        return []
     positive: list[float] = []
+    append = positive.append
+    inf = _INF
+    ninf = _NINF
+    isfinite = math.isfinite
     for raw in prices:
-        if isinstance(raw, bool):
+        if type(raw) is float:
+            if 0.0 < raw < inf:
+                append(raw)
+            elif ninf < raw <= 0.0:
+                continue
+            else:
+                raise ValueError(f"Non-finite price value: {raw!r}")
+        elif isinstance(raw, bool):
             raise ValueError(f"Boolean value is not valid for price: {raw!r}")
-        val = float(raw)
-        if not math.isfinite(val):
-            raise ValueError(f"Non-finite price value: {raw!r}")
-        if val > 0:
-            positive.append(val)
+        else:
+            val = float(raw)
+            if not isfinite(val):
+                raise ValueError(f"Non-finite price value: {raw!r}")
+            if val > 0.0:
+                append(val)
     return positive
 
 
 def _percentile(sorted_vals: list[float], p: float) -> float:
-    if len(sorted_vals) == 1:
+    n = len(sorted_vals)
+    if n == 1:
         return sorted_vals[0]
-    idx = (len(sorted_vals) - 1) * p
+    nm1 = n - 1
+    idx = nm1 * p
     lo = int(idx)
-    hi = min(lo + 1, len(sorted_vals) - 1)
-    frac = idx - lo
-    return sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * frac
+    hi = lo + 1 if lo < nm1 else nm1
+    v_lo = sorted_vals[lo]
+    return v_lo + (sorted_vals[hi] - v_lo) * (idx - lo)
+
+
+def _tukey_slice_bounds(clean: list[float], n: int) -> tuple[int, int]:
+    if n < 4:
+        return 0, n
+    nm1 = n - 1
+    idx1 = nm1 * 0.25
+    lo1 = int(idx1)
+    v_lo1 = clean[lo1]
+    q1 = v_lo1 + (clean[lo1 + 1] - v_lo1) * (idx1 - lo1)
+
+    idx3 = nm1 * 0.75
+    lo3 = int(idx3)
+    v_lo3 = clean[lo3]
+    q3 = v_lo3 + (clean[lo3 + 1] - v_lo3) * (idx3 - lo3)
+
+    iqr = q3 - q1
+    if iqr <= 0.0:
+        idx_m = nm1 * 0.50
+        lo_m = int(idx_m)
+        v_lom = clean[lo_m]
+        med = v_lom + (clean[lo_m + 1] - v_lom) * (idx_m - lo_m)
+        half_med = 0.5 * med
+        start = bisect_left(clean, med - half_med)
+        while start > 0 and abs(clean[start - 1] - med) <= half_med:
+            start -= 1
+        while start < n and abs(clean[start] - med) > half_med:
+            start += 1
+        end = bisect_right(clean, med + half_med, start, n)
+        while end < n and abs(clean[end] - med) <= half_med:
+            end += 1
+        while end > start and abs(clean[end - 1] - med) > half_med:
+            end -= 1
+        return (start, end) if end > start else (0, n)
+
+    fence = 1.5 * iqr
+    start = bisect_left(clean, q1 - fence)
+    end = bisect_right(clean, q3 + fence, start, n)
+    return (start, end) if end > start else (0, n)
 
 
 def trim_outliers_iqr(prices: list[float]) -> list[float]:
     """Remove extreme low/high noisy listings using Tukey's 1.5x interquartile range rule."""
-    clean = sorted(_validate_finite_prices(prices))
-    if len(clean) < 4:
+    clean = _validate_finite_prices(prices)
+    n = len(clean)
+    if n <= 1:
         return clean
-    q1 = _percentile(clean, 0.25)
-    q3 = _percentile(clean, 0.75)
-    iqr = q3 - q1
-    if iqr <= 0:
-        med = _percentile(clean, 0.50)
-        trimmed = [p for p in clean if abs(p - med) <= 0.5 * med]
-        return trimmed or clean
-    lo, hi = q1 - 1.5 * iqr, q3 + 1.5 * iqr
-    trimmed = [p for p in clean if lo <= p <= hi]
-    return trimmed or clean
+    clean.sort()
+    if n < 4:
+        return clean
+    start, end = _tukey_slice_bounds(clean, n)
+    return clean if (start == 0 and end == n) else clean[start:end]
 
 
 def compute_market_valuation(
@@ -61,32 +116,61 @@ def compute_market_valuation(
         raise ValueError(f"Non-finite anchor_cap_ratio: {anchor_cap_ratio!r}")
     if anchor_cap_eur is not None and (isinstance(anchor_cap_eur, bool) or not math.isfinite(anchor_cap_eur)):
         raise ValueError(f"Non-finite anchor_cap_eur: {anchor_cap_eur!r}")
-    raw = _validate_finite_prices(comp_prices)
-    trimmed = trim_outliers_iqr(raw)
-    if not trimmed:
+
+    clean = _validate_finite_prices(comp_prices)
+    sample_count = len(clean)
+    if sample_count == 0:
         return MarketValuation(
-            sample_count=len(raw),
+            sample_count=0,
             trimmed_count=0,
             liquidity_score=0,
             low_liquidity=True,
         )
 
-    median = round(_percentile(trimmed, 0.50), 2)
-    fast_p40 = round(_percentile(trimmed, 0.40), 2)
-    if anchor_cap_eur is not None and anchor_cap_eur > 0:
+    if sample_count > 1:
+        clean.sort()
+
+    start, end = _tukey_slice_bounds(clean, sample_count)
+    trimmed_count = end - start
+
+    if trimmed_count == 1:
+        median = round(clean[start], 2)
+        fast_p40 = median
+        spread_ratio = 0.0
+    else:
+        mm1 = trimmed_count - 1
+        idx = mm1 * 0.50
+        lo = int(idx)
+        v_lo = clean[start + lo]
+        median = round(v_lo + (clean[start + lo + 1] - v_lo) * (idx - lo), 2)
+
+        idx = mm1 * 0.40
+        lo = int(idx)
+        v_lo = clean[start + lo]
+        fast_p40 = round(v_lo + (clean[start + lo + 1] - v_lo) * (idx - lo), 2)
+
+        idx = mm1 * 0.25
+        lo = int(idx)
+        v_lo = clean[start + lo]
+        q1 = v_lo + (clean[start + lo + 1] - v_lo) * (idx - lo)
+
+        idx = mm1 * 0.75
+        lo = int(idx)
+        v_lo = clean[start + lo]
+        q3 = v_lo + (clean[start + lo + 1] - v_lo) * (idx - lo)
+
+        spread_ratio = round((q3 - q1) / median, 4) if median > 0.0 else 1.0
+
+    if anchor_cap_eur is not None and anchor_cap_eur > 0.0:
         fast_p40 = round(min(fast_p40, anchor_cap_eur * anchor_cap_ratio), 2)
 
-    q1 = _percentile(trimmed, 0.25)
-    q3 = _percentile(trimmed, 0.75)
-    spread_ratio = round((q3 - q1) / median, 4) if median > 0 else 1.0
-
     # Density rewards active comparable depth; tight IQR spread rewards predictable market pricing
-    density_pts = min(65.0, len(trimmed) * 8.0)
+    density_pts = min(65.0, trimmed_count * 8.0)
     stability_pts = max(0.0, 35.0 * (1.0 - min(1.0, spread_ratio)))
     liquidity = int(round(min(100.0, density_pts + stability_pts)))
     return MarketValuation(
-        sample_count=len(raw),
-        trimmed_count=len(trimmed),
+        sample_count=sample_count,
+        trimmed_count=trimmed_count,
         median_eur=median,
         fast_sell_p40_eur=fast_p40,
         spread_ratio=spread_ratio,
