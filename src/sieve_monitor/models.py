@@ -15,6 +15,7 @@ _INTERNAL_HOSTS = frozenset({
     "ip6-loopback",
     "metadata",
     "metadata.google.internal",
+    "metadata.goog",
     "instance-data",
 })
 _INTERNAL_SUFFIXES = (
@@ -47,7 +48,12 @@ def _reject_bool(value: object) -> object:
 
 
 def _normalize_utc(dt: datetime) -> datetime:
-    return dt.replace(tzinfo=timezone.utc) if dt.tzinfo is None else dt.astimezone(timezone.utc)
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    try:
+        return dt.astimezone(timezone.utc)
+    except OverflowError as exc:
+        raise ValueError("Timestamp overflows UTC range.") from exc
 
 
 def _parse_inet_aton_part(part: str) -> int | None:

@@ -14,22 +14,43 @@ from .models import FilterVerdict, ProductSnapshot, SieveConfig
 from .storage import SnapshotStore
 
 
+_MAX_CATALOG_BYTES = 50 * 1024 * 1024
+_MAX_MONETARY_EUR = 1e12
+_MIN_RESALE_EUR = 1e-6
+
+
 def load_catalog(path: Path) -> tuple[list[ProductSnapshot], list[dict[str, str]]]:
     """Parse and validate a supplier JSON feed, separating valid snapshots from blocked rows.
 
     Invalid or SSRF-blocked entries are collected in rejected_inputs instead of aborting the batch.
     """
-    raw = json.loads(path.read_text(encoding="utf-8"))
+    with path.open("rb") as fh:
+        payload = fh.read(_MAX_CATALOG_BYTES + 1)
+    if len(payload) > _MAX_CATALOG_BYTES:
+        raise ValueError(f"Catalog file exceeds maximum allowed size ({_MAX_CATALOG_BYTES} bytes).")
+    try:
+        raw = json.loads(payload.decode("utf-8"))
+    except RecursionError as exc:
+        raise ValueError("Catalog JSON nesting depth exceeds safe limit.") from exc
     if not isinstance(raw, list):
         raise ValueError("Catalog JSON must be a list of product objects.")
     valid: list[ProductSnapshot] = []
     rejected_inputs: list[dict[str, str]] = []
     for idx, entry in enumerate(raw):
         try:
-            valid.append(ProductSnapshot.model_validate(entry))
+            snap = ProductSnapshot.model_validate(entry)
         except ValidationError as exc:
             sku = str(entry.get("sku", f"row_{idx}")) if isinstance(entry, dict) else f"row_{idx}"
             rejected_inputs.append({"sku": sku, "error": exc.errors()[0]["msg"]})
+            continue
+        if not (
+            snap.supplier_price_eur <= _MAX_MONETARY_EUR
+            and snap.shipping_cost_eur <= _MAX_MONETARY_EUR
+            and _MIN_RESALE_EUR <= snap.target_resale_eur <= _MAX_MONETARY_EUR
+        ):
+            rejected_inputs.append({"sku": snap.sku, "error": "Monetary fields exceed safe finite range."})
+            continue
+        valid.append(snap)
     return valid, rejected_inputs
 
 

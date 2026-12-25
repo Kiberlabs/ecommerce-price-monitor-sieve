@@ -14,6 +14,7 @@ from .models import PriceAlert, ProductSnapshot
 
 _REGISTRY_LOCK = threading.Lock()
 _PATH_LOCKS: dict[Path, threading.RLock] = {}
+_TX_LOCAL = threading.local()
 
 
 def _close_conn_box(box: list[sqlite3.Connection | None]) -> None:
@@ -75,6 +76,7 @@ class SnapshotStore:
         self.db_path = Path(db_path)
         if str(self.db_path) != ":memory:":
             self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._path_key: Path | None = None if str(self.db_path) == ":memory:" else self.db_path.resolve()
         self._lock = _lock_for_path(self.db_path)
         self._tx_depth = 0
         self._conn_box: list[sqlite3.Connection | None] = [None]
@@ -131,6 +133,15 @@ class SnapshotStore:
     def transaction(self) -> Iterator[None]:
         """Serialize writes across threads and SQLite connections via BEGIN IMMEDIATE."""
         with self._lock:
+            owners: dict[Path, SnapshotStore] | None = getattr(_TX_LOCAL, "owners", None)
+            if owners is None:
+                owners = {}
+                _TX_LOCAL.owners = owners
+            active = owners.get(self._path_key) if self._path_key is not None else None
+            if active is not None and active is not self:
+                raise RuntimeError(
+                    f"Nested transaction across distinct SnapshotStore instances for {self._path_key}."
+                )
             conn = self._ensure_conn()
             is_outer = self._tx_depth == 0
             if is_outer:
@@ -142,6 +153,8 @@ class SnapshotStore:
                         if "locked" not in str(exc).lower() or attempt == 19:
                             raise
                         time.sleep(0.02 + random.uniform(0.0, 0.03))
+                if self._path_key is not None:
+                    owners[self._path_key] = self
             self._tx_depth += 1
             try:
                 yield
@@ -154,6 +167,8 @@ class SnapshotStore:
                     conn.execute("COMMIT;")
             finally:
                 self._tx_depth -= 1
+                if is_outer and self._path_key is not None:
+                    owners.pop(self._path_key, None)
 
     def journal_mode(self) -> str:
         with self._lock:

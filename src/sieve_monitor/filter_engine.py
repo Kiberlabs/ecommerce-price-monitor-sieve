@@ -3,12 +3,25 @@ from __future__ import annotations
 import math
 from bisect import bisect_left, bisect_right
 from datetime import datetime
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 from .models import FilterVerdict, MarketValuation, PriceAlert, ProductSnapshot, SieveConfig, _normalize_utc
 from .storage import SnapshotStore
 
 _INF = math.inf
 _NINF = -math.inf
+_CENT = Decimal("0.01")
+_BP4 = Decimal("0.0001")
+
+
+def _round_decimal(value: Decimal, quantum: Decimal, err_msg: str) -> float:
+    try:
+        rounded = float(value.quantize(quantum, rounding=ROUND_HALF_UP))
+    except (InvalidOperation, OverflowError):
+        rounded = float(value)
+    if not math.isfinite(rounded):
+        raise ValueError(err_msg)
+    return 0.0 if rounded == 0.0 else rounded
 
 
 def _validate_finite_prices(prices: list[float]) -> list[float]:
@@ -142,7 +155,8 @@ def compute_market_valuation(
         idx = mm1 * 0.50
         lo = int(idx)
         v_lo = clean[start + lo]
-        median = round(v_lo + (clean[start + lo + 1] - v_lo) * (idx - lo), 2)
+        raw_median = v_lo + (clean[start + lo + 1] - v_lo) * (idx - lo)
+        median = round(raw_median, 2)
 
         idx = mm1 * 0.40
         lo = int(idx)
@@ -159,7 +173,8 @@ def compute_market_valuation(
         v_lo = clean[start + lo]
         q3 = v_lo + (clean[start + lo + 1] - v_lo) * (idx - lo)
 
-        spread_ratio = round((q3 - q1) / median, 4) if median > 0.0 else 1.0
+        raw_spread = (q3 - q1) / raw_median if raw_median > 0.0 else 1.0
+        spread_ratio = round(raw_spread, 4) if math.isfinite(raw_spread) else 1.0
 
     if anchor_cap_eur is not None and anchor_cap_eur > 0.0:
         fast_p40 = round(min(fast_p40, anchor_cap_eur * anchor_cap_ratio), 2)
@@ -179,12 +194,7 @@ def compute_market_valuation(
     )
 
 
-def compute_net_economics(item: ProductSnapshot, cfg: SieveConfig) -> tuple[float, float]:
-    """Calculate net unit profit (EUR) and net margin ratio after all selling costs.
-
-    Deducts supplier price, outbound shipping, marketplace commission, and return reserve
-    from target_resale_eur. Returns (rounded_profit_eur, rounded_margin_ratio).
-    """
+def _compute_net_economics_decimal(item: ProductSnapshot, cfg: SieveConfig) -> tuple[Decimal, Decimal]:
     vals = (
         item.supplier_price_eur,
         item.target_resale_eur,
@@ -194,15 +204,31 @@ def compute_net_economics(item: ProductSnapshot, cfg: SieveConfig) -> tuple[floa
     )
     if any(isinstance(v, bool) or not math.isfinite(v) for v in vals) or item.target_resale_eur <= 0:
         raise ValueError("Economic inputs must be finite non-boolean numbers with positive target_resale_eur.")
-    if cfg.marketplace_fee_pct + cfg.return_reserve_pct >= 1.0:
+    fee_pct = Decimal(str(cfg.marketplace_fee_pct))
+    reserve_pct = Decimal(str(cfg.return_reserve_pct))
+    if fee_pct + reserve_pct >= Decimal("1"):
         raise ValueError("Combined marketplace_fee_pct and return_reserve_pct must be < 1.0.")
-    fees = item.target_resale_eur * (cfg.marketplace_fee_pct + cfg.return_reserve_pct)
-    total_cost = item.supplier_price_eur + item.shipping_cost_eur + fees
-    net_profit = item.target_resale_eur - total_cost
-    net_margin = net_profit / item.target_resale_eur
-    if not (math.isfinite(net_profit) and math.isfinite(net_margin)):
+    supplier = Decimal(str(item.supplier_price_eur))
+    resale = Decimal(str(item.target_resale_eur))
+    shipping = Decimal(str(item.shipping_cost_eur))
+    fees = resale * (fee_pct + reserve_pct)
+    total_cost = supplier + shipping + fees
+    net_profit = resale - total_cost
+    net_margin = net_profit / resale
+    if not all(math.isfinite(float(x)) for x in (fees, total_cost, net_profit, net_margin)):
         raise ValueError("Computed economic metrics overflowed to non-finite values.")
-    return round(net_profit, 2), round(net_margin, 4)
+    return net_profit, net_margin
+
+
+def compute_net_economics(item: ProductSnapshot, cfg: SieveConfig) -> tuple[float, float]:
+    """Calculate net unit profit (EUR) and net margin ratio after all selling costs.
+
+    Deducts supplier price, outbound shipping, marketplace commission, and return reserve
+    from target_resale_eur. Returns (rounded_profit_eur, rounded_margin_ratio).
+    """
+    net_profit_d, net_margin_d = _compute_net_economics_decimal(item, cfg)
+    err_msg = "Computed economic metrics overflowed to non-finite values."
+    return _round_decimal(net_profit_d, _CENT, err_msg), _round_decimal(net_margin_d, _BP4, err_msg)
 
 
 def detect_price_drop(
@@ -227,12 +253,18 @@ def detect_price_drop(
         return None
     if previous_price is None or previous_price <= 0 or item.supplier_price_eur >= previous_price:
         return None
-    raw_drop = (previous_price - item.supplier_price_eur) / previous_price
-    if not math.isfinite(raw_drop):
-        raise ValueError("Computed price drop overflowed to a non-finite value.")
-    if raw_drop < min_drop_pct:
+    prev_d = Decimal(str(previous_price))
+    curr_d = Decimal(str(item.supplier_price_eur))
+    min_d = Decimal(str(min_drop_pct))
+    diff_d = prev_d - curr_d
+    raw_drop_d = diff_d / prev_d
+    err_msg = "Computed price drop overflowed to a non-finite value."
+    if not math.isfinite(float(raw_drop_d)):
+        raise ValueError(err_msg)
+    # Cross-multiply so exact thresholds avoid division rounding drift.
+    if diff_d < prev_d * min_d:
         return None
-    drop_pct = round(raw_drop, 4)
+    drop_pct = _round_decimal(raw_drop_d, _BP4, err_msg)
     return PriceAlert(
         sku=item.sku,
         title=item.title,
@@ -255,7 +287,10 @@ def evaluate_product(
     (2) Net profit & margin floor check -> (3) Weighted 0-100 priority score
     combining margin, rating, delivery speed, and active price-drop bonus.
     """
-    net_profit, net_margin = compute_net_economics(item, cfg)
+    net_profit_d, net_margin_d = _compute_net_economics_decimal(item, cfg)
+    err_msg = "Computed economic metrics overflowed to non-finite values."
+    net_profit = _round_decimal(net_profit_d, _CENT, err_msg)
+    net_margin = _round_decimal(net_margin_d, _BP4, err_msg)
     alert = detect_price_drop(
         item,
         previous_price,
@@ -287,10 +322,10 @@ def evaluate_product(
             price_alert=alert,
         )
 
-    # Stage 2: Unit economics & margin floor
-    if net_profit < cfg.min_net_profit_eur:
+    # Stage 2: Unit economics & margin floor (compare unrounded Decimals)
+    if net_profit_d < Decimal(str(cfg.min_net_profit_eur)):
         reasons.append(f"net_profit<{cfg.min_net_profit_eur:.2f}")
-    if net_margin < cfg.min_net_margin_pct:
+    if net_margin_d < Decimal(str(cfg.min_net_margin_pct)):
         reasons.append(f"net_margin<{cfg.min_net_margin_pct:.2%}")
 
     if reasons:

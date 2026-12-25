@@ -14,7 +14,8 @@ from pathlib import Path
 import pytest
 from pydantic import ValidationError
 
-from sieve_monitor.cli import export_csv, main as cli_main
+from sieve_monitor import cli as cli_mod
+from sieve_monitor.cli import export_csv, load_catalog, main as cli_main
 from sieve_monitor.filter_engine import (
     compute_market_valuation,
     compute_net_economics,
@@ -774,3 +775,204 @@ def test_pareto_tukey_bounds_and_7_field_valuation_contract() -> None:
 
     one = compute_market_valuation([42.5])
     assert one.sample_count == 1 and one.trimmed_count == 1 and one.median_eur == 42.5
+
+
+@pytest.mark.parametrize(
+    "bad_ts",
+    [
+        "9999-12-31T23:59:59-01:00",
+        "0001-01-01T00:00:00+01:00",
+    ],
+)
+def test_boundary_timezone_overflow_quarantined_in_load_catalog(tmp_path: Path, bad_ts: str) -> None:
+    with pytest.raises(ValidationError):
+        _sample_product(recorded_at=bad_ts)
+    with pytest.raises(ValidationError):
+        PriceAlert(
+            sku="S",
+            title="T",
+            previous_price_eur=100.0,
+            current_price_eur=80.0,
+            drop_pct=0.2,
+            recorded_at=bad_ts,
+        )
+    with pytest.raises(ValueError, match="UTC range"):
+        detect_price_drop(
+            _sample_product(),
+            previous_price=100.0,
+            min_drop_pct=0.1,
+            previous_recorded_at=datetime.fromisoformat(bad_ts),
+        )
+
+    catalog = tmp_path / "tz_overflow.json"
+    catalog.write_text(
+        json.dumps([
+            {
+                "sku": "OK-TZ",
+                "title": "Valid Item",
+                "supplier_url": "https://supplier.example.eu/ok",
+                "supplier_price_eur": 50.0,
+                "target_resale_eur": 100.0,
+            },
+            {
+                "sku": "BAD-TZ",
+                "title": "Overflow Item",
+                "supplier_url": "https://supplier.example.eu/bad",
+                "supplier_price_eur": 50.0,
+                "target_resale_eur": 100.0,
+                "recorded_at": bad_ts,
+            },
+        ]),
+        encoding="utf-8",
+    )
+    valid, rejected = load_catalog(catalog)
+    assert [v.sku for v in valid] == ["OK-TZ"]
+    assert len(rejected) == 1 and rejected[0]["sku"] == "BAD-TZ"
+
+
+def test_load_catalog_quarantines_extreme_and_subnormal_floats(tmp_path: Path) -> None:
+    catalog = tmp_path / "extreme.json"
+    catalog.write_text(
+        json.dumps([
+            {
+                "sku": "OK-FLOAT",
+                "title": "Valid Item",
+                "supplier_url": "https://supplier.example.eu/ok",
+                "supplier_price_eur": 40.0,
+                "target_resale_eur": 100.0,
+            },
+            {
+                "sku": "DOS-SUB",
+                "title": "Subnormal",
+                "supplier_url": "https://supplier.example.eu/1",
+                "supplier_price_eur": 100.0,
+                "target_resale_eur": 1e-320,
+            },
+            {
+                "sku": "DOS-MAX",
+                "title": "Huge",
+                "supplier_url": "https://supplier.example.eu/2",
+                "supplier_price_eur": 1e308,
+                "target_resale_eur": 1e308,
+                "shipping_cost_eur": 1e308,
+            },
+        ]),
+        encoding="utf-8",
+    )
+    valid, rejected = load_catalog(catalog)
+    assert [v.sku for v in valid] == ["OK-FLOAT"]
+    assert [r["sku"] for r in rejected] == ["DOS-SUB", "DOS-MAX"]
+
+    with SnapshotStore(tmp_path / "extreme.db") as store:
+        verdicts = run_sieve_batch(valid, store, SieveConfig())
+        assert len(verdicts) == 1 and verdicts[0].sku == "OK-FLOAT"
+        assert store.get_previous_price("OK-FLOAT") == pytest.approx(40.0)
+
+
+def test_load_catalog_caps_size_and_nesting_depth(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    nested = tmp_path / "nested.json"
+    nested.write_text("[" * 50000 + "]" * 50000, encoding="utf-8")
+    with pytest.raises(ValueError, match="nesting depth"):
+        load_catalog(nested)
+
+    oversized = tmp_path / "oversized.json"
+    oversized.write_text(" " * 100 + "[]", encoding="utf-8")
+    monkeypatch.setattr(cli_mod, "_MAX_CATALOG_BYTES", 64)
+    with pytest.raises(ValueError, match="maximum allowed size"):
+        load_catalog(oversized)
+
+
+@pytest.mark.parametrize(
+    "bad_url",
+    [
+        "http://metadata.goog/computeMetadata/v1/",
+        "https://metadata.goog./computeMetadata/v1/",
+    ],
+)
+def test_ssrf_guard_blocks_metadata_goog(bad_url: str) -> None:
+    with pytest.raises(ValidationError):
+        _sample_product(supplier_url=bad_url)
+
+
+def test_evaluate_product_uses_unrounded_decimal_gates_and_round_half_up() -> None:
+    sub_margin = evaluate_product(
+        _sample_product(sku="X1", supplier_price_eur=66.004, target_resale_eur=100.0, shipping_cost_eur=0.0),
+        SieveConfig(),
+    )
+    assert sub_margin.approved is False
+    assert sub_margin.stage_reached == "margin_sieve"
+    assert sub_margin.net_margin_pct == 0.18
+    assert "net_margin<18.00%" in sub_margin.reasons
+
+    sub_profit = evaluate_product(
+        _sample_product(sku="X2", supplier_price_eur=76.004, target_resale_eur=100.0, shipping_cost_eur=0.0),
+        SieveConfig(min_net_profit_eur=8.0, min_net_margin_pct=0.0),
+    )
+    assert sub_profit.approved is False
+    assert sub_profit.stage_reached == "margin_sieve"
+    assert sub_profit.net_profit_eur == 8.0
+    assert "net_profit<8.00" in sub_profit.reasons
+
+    half_up_item = _sample_product(sku="X3", supplier_price_eur=10.005, target_resale_eur=20.0, shipping_cost_eur=0.0)
+    half_up_cfg = SieveConfig(
+        marketplace_fee_pct=0.0,
+        return_reserve_pct=0.0,
+        min_net_profit_eur=10.0,
+        min_net_margin_pct=0.0,
+    )
+    profit, margin = compute_net_economics(half_up_item, half_up_cfg)
+    assert profit == 10.0
+    assert margin == 0.4998
+    verdict = evaluate_product(half_up_item, half_up_cfg)
+    assert verdict.approved is False
+    assert verdict.net_profit_eur == 10.0
+
+
+@pytest.mark.parametrize(
+    ("prev_price", "curr_price"),
+    [
+        (96.0, 86.4),
+        (1.0, 0.9),
+    ],
+)
+def test_detect_price_drop_exact_threshold_decimal(prev_price: float, curr_price: float) -> None:
+    item = _sample_product(sku="DROP-EXACT", supplier_price_eur=curr_price, target_resale_eur=150.0)
+    alert = detect_price_drop(item, previous_price=prev_price, min_drop_pct=0.10)
+    assert alert is not None and alert.drop_pct == 0.1
+
+    no_drop_verdict = evaluate_product(item, SieveConfig(price_drop_alert_pct=0.10))
+    drop_verdict = evaluate_product(item, SieveConfig(price_drop_alert_pct=0.10), previous_price=prev_price)
+    assert drop_verdict.price_alert is not None and drop_verdict.price_alert.drop_pct == 0.1
+    assert drop_verdict.score == pytest.approx(min(100.0, no_drop_verdict.score + 10.0))
+
+
+def test_compute_market_valuation_unrounded_median_for_subcent_spread() -> None:
+    four_same = compute_market_valuation([0.004, 0.004, 0.004, 0.004])
+    one_same = compute_market_valuation([0.004])
+    assert four_same.spread_ratio == 0.0
+    assert four_same.liquidity_score > one_same.liquidity_score
+
+    mixed = compute_market_valuation([0.006, 0.006, 0.01, 0.01])
+    assert mixed.spread_ratio == 0.5
+
+    extreme = compute_market_valuation([1e-308, 1e-308, 1e-308, 1e308, 1e308])
+    assert extreme.spread_ratio is not None and math.isfinite(extreme.spread_ratio)
+    assert extreme.spread_ratio == 1.0
+
+
+def test_nested_transaction_across_distinct_stores_fails_fast(tmp_path: Path) -> None:
+    import time
+
+    db_file = tmp_path / "nested_tx.db"
+    item1 = _sample_product(sku="SKU-TX-1", supplier_price_eur=50.0)
+    item2 = _sample_product(sku="SKU-TX-2", supplier_price_eur=60.0)
+    with SnapshotStore(db_file) as s1, SnapshotStore(db_file) as s2:
+        t0 = time.monotonic()
+        with s1.transaction():
+            with s1.transaction():
+                s1.save_observation(item1)
+            with pytest.raises(RuntimeError, match="Nested transaction"):
+                s2.save_observation(item2)
+        assert time.monotonic() - t0 < 1.0
+        assert s1.get_previous_price("SKU-TX-1") == pytest.approx(50.0)
+        assert s1.get_previous_price("SKU-TX-2") is None
