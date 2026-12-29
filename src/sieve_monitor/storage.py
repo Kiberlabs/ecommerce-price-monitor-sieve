@@ -12,9 +12,30 @@ from pathlib import Path
 
 from .models import PriceAlert, ProductSnapshot
 
+class _PathLock:
+    """Weak-referenceable RLock wrapper so _PATH_LOCKS evicts unused DB path locks."""
+
+    __slots__ = ("_lock", "__weakref__")
+
+    def __init__(self) -> None:
+        self._lock = threading.RLock()
+
+    def __enter__(self) -> bool:
+        return self._lock.acquire()
+
+    def __exit__(self, *_: object) -> None:
+        self._lock.release()
+
+
+_LOCK_RETRY_DEADLINE_SEC = 5.0
 _REGISTRY_LOCK = threading.Lock()
-_PATH_LOCKS: dict[Path, threading.RLock] = {}
+_PATH_LOCKS: weakref.WeakValueDictionary[Path, _PathLock] = weakref.WeakValueDictionary()
 _TX_LOCAL = threading.local()
+
+
+def _is_lock_error(exc: sqlite3.OperationalError) -> bool:
+    msg = str(exc).lower()
+    return "locked" in msg or "busy" in msg
 
 
 def _close_conn_box(box: list[sqlite3.Connection | None]) -> None:
@@ -24,14 +45,14 @@ def _close_conn_box(box: list[sqlite3.Connection | None]) -> None:
         conn.close()
 
 
-def _lock_for_path(db_path: Path) -> threading.RLock:
+def _lock_for_path(db_path: Path) -> _PathLock:
     if str(db_path) == ":memory:":
-        return threading.RLock()
+        return _PathLock()
     key = db_path.resolve()
     with _REGISTRY_LOCK:
         lock = _PATH_LOCKS.get(key)
         if lock is None:
-            lock = threading.RLock()
+            lock = _PathLock()
             _PATH_LOCKS[key] = lock
         return lock
 
@@ -93,6 +114,7 @@ class SnapshotStore:
         try:
             conn.row_factory = sqlite3.Row
             conn.execute("PRAGMA busy_timeout=5000;")
+            conn.execute("PRAGMA synchronous=NORMAL;")
             conn.execute("PRAGMA foreign_keys=ON;")
         except BaseException:
             conn.close()
@@ -111,27 +133,28 @@ class SnapshotStore:
 
     def _init_schema(self) -> None:
         with self._lock:
-            for attempt in range(20):
+            deadline = time.monotonic() + _LOCK_RETRY_DEADLINE_SEC
+            while True:
                 try:
                     conn = self._ensure_conn()
                     row = conn.execute("PRAGMA journal_mode;").fetchone()
                     if not row or str(row[0]).lower() != "wal":
                         conn.execute("PRAGMA journal_mode=WAL;")
-                    conn.execute("PRAGMA synchronous=NORMAL;")
                     conn.executescript(SCHEMA_SQL)
                     break
                 except sqlite3.OperationalError as exc:
-                    if "locked" not in str(exc).lower() or attempt == 19:
+                    remaining = deadline - time.monotonic()
+                    if not _is_lock_error(exc) or remaining <= 0.0:
                         self._drop_conn()
                         raise
-                    time.sleep(0.02 + random.uniform(0.0, 0.03))
+                    time.sleep(min(0.02 + random.uniform(0.0, 0.03), remaining))
                 except BaseException:
                     self._drop_conn()
                     raise
 
     @contextmanager
     def transaction(self) -> Iterator[None]:
-        """Serialize writes across threads and SQLite connections via BEGIN IMMEDIATE."""
+        """Serialize writes via BEGIN IMMEDIATE with real SQLite SAVEPOINT nesting."""
         with self._lock:
             owners: dict[Path, SnapshotStore] | None = getattr(_TX_LOCAL, "owners", None)
             if owners is None:
@@ -144,27 +167,43 @@ class SnapshotStore:
                 )
             conn = self._ensure_conn()
             is_outer = self._tx_depth == 0
+            savepoint = ""
             if is_outer:
-                for attempt in range(20):
+                deadline = time.monotonic() + _LOCK_RETRY_DEADLINE_SEC
+                while True:
                     try:
                         conn.execute("BEGIN IMMEDIATE;")
                         break
                     except sqlite3.OperationalError as exc:
-                        if "locked" not in str(exc).lower() or attempt == 19:
+                        remaining = deadline - time.monotonic()
+                        if not _is_lock_error(exc) or remaining <= 0.0:
                             raise
-                        time.sleep(0.02 + random.uniform(0.0, 0.03))
+                        time.sleep(min(0.02 + random.uniform(0.0, 0.03), remaining))
                 if self._path_key is not None:
                     owners[self._path_key] = self
+            else:
+                savepoint = f"_tx_{self._tx_depth}"
+                conn.execute(f"SAVEPOINT {savepoint};")
+
             self._tx_depth += 1
             try:
                 yield
+                if is_outer:
+                    if conn.in_transaction:
+                        conn.execute("COMMIT;")
+                else:
+                    conn.execute(f"RELEASE SAVEPOINT {savepoint};")
             except BaseException:
-                if is_outer and conn.in_transaction:
-                    conn.execute("ROLLBACK;")
+                try:
+                    if is_outer:
+                        if conn.in_transaction:
+                            conn.execute("ROLLBACK;")
+                    elif conn.in_transaction:
+                        conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint};")
+                        conn.execute(f"RELEASE SAVEPOINT {savepoint};")
+                except BaseException:
+                    self._drop_conn()
                 raise
-            else:
-                if is_outer and conn.in_transaction:
-                    conn.execute("COMMIT;")
             finally:
                 self._tx_depth -= 1
                 if is_outer and self._path_key is not None:

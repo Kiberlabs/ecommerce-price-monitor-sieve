@@ -10,7 +10,7 @@
 
 A deterministic, **zero-token Python price monitoring and unit-economics filtering engine** built for B2B e-commerce teams, wholesale distributors, and marketplace operators.
 
-Instead of burning LLM tokens on noisy supplier feeds, `sieve-monitor` enforces strict operational gates, net-margin thresholds (after marketplace fees, shipping, and return reserves), SSRF input sanitization, and historical price-drop detection backed by concurrent **SQLite (`WAL`)** storage.
+Instead of burning LLM tokens on noisy supplier feeds, `sieve-monitor` enforces strict operational gates, net-margin thresholds (after marketplace fees, shipping, and return reserves), offline SSRF ingestion hygiene, and historical price-drop detection backed by **SQLite (`WAL`)** storage.
 
 
 > **Public Evaluation Sandbox & Scope Note:** This repository contains the open reference core and deterministic `pytest` harness operating on synthetic fixtures (`data/sample_*`) under the [MIT License](LICENSE). Production connectors (live anti-bot scrapers, WhatsApp/Telegram cloud webhooks, ERP/SAP & VIES adapters, and multi-tenant deployment manifests) are maintained in **KiberLabs Private Enterprise Repositories** and delivered under client SOW.
@@ -30,11 +30,11 @@ flowchart LR
 
 ## Key Engineering Highlights
 
-- **Zero-Token Deterministic Speed:** Evaluates thousands of supplier SKUs per second locally with zero external LLM API cost or latency.
-- **True Net-Margin Math:** Accounts for supplier cost, outbound shipping, marketplace commission (`12%` default), and return/refund reserve (`4%` default) before approving any SKU.
-- **Concurrent SQLite WAL Persistence:** Configured with `PRAGMA journal_mode=WAL` and `busy_timeout=5000` to prevent reader/writer lock contention during scheduled cron scrapes.
-- **Built-in SSRF Boundary Validation:** Rejects non-HTTP schemes, loopback/private IPv4 & IPv6 ranges (`127.0.0.0/8`, `169.254.169.254`, RFC1918), and `.internal`/`.local` hostnames at ingestion time.
-- **IQR Outlier Trimming & Liquidity Scoring (`0–100`):** `trim_outliers_iqr()` and `compute_market_valuation()` strip noisy lowball/inflated listings via Tukey's `1.5x IQR` rule, compute `P40` competitive fast-sell targets (with optional anchor cap), and score market liquidity before capital allocation.
+- **Zero-Token Deterministic Speed (In-Memory vs Persisted):** Pure in-memory SKU evaluation (`evaluate_product()`, `trim_outliers_iqr()`, `compute_market_valuation()`) runs locally with zero external LLM API cost or latency. End-to-end persisted throughput is bounded by SQLite write transactions (`run_sieve_batch()` batches a feed inside one `BEGIN IMMEDIATE` transaction, whereas direct `save_observation()` calls commit per SKU).
+- **True Net-Margin Math (`Decimal`):** Stage 2 unit economics deduct supplier cost, outbound shipping, marketplace commission (`12%` default), and return/refund reserve (`4%` default) using exact `Decimal` arithmetic (`ROUND_HALF_UP`) before approving any SKU. (Comparable market valuation/percentiles use binary float `round()`.)
+- **SQLite WAL Persistence & Nested Savepoints:** `SnapshotStore` configures `PRAGMA journal_mode=WAL`, `PRAGMA synchronous=NORMAL`, and `busy_timeout=5000` (bounded by a single `5.0s` monotonic retry deadline) with `BEGIN IMMEDIATE` transactions and SQLite `SAVEPOINT` nesting for safe partial rollback. WAL enables concurrent readers across separate OS processes; in-process operations targeting the same DB path serialize through a weakref-evicting per-path re-entrant lock over the store's connection.
+- **Offline SSRF Ingestion Hygiene:** `ProductSnapshot.supplier_url` (`validate_public_http_url()`) enforces **offline, syntactic** URL validation at ingestion time—rejecting non-HTTP(S) schemes, credentials, control characters, obfuscated IPv4 literals (octal, hex, integer, shorthand, and malformed leading-zero numeric labels), loopback/private/CGNAT/transition IPv4 & IPv6 ranges (`127.0.0.0/8`, `169.254.169.254`, `100.64.0.0/10`, RFC1918, `64:ff9b::/96`), and `.internal`/`.local` suffixes. Because ingestion validation does **not** perform DNS resolution, any live HTTP fetcher must enforce connect-time DNS resolution, IP pinning, and redirect re-validation independently.
+- **IQR Outlier Trimming & Liquidity Scoring (`0–100`):** `trim_outliers_iqr()` and `compute_market_valuation()` strip noisy lowball/inflated listings using Tukey's `1.5x IQR` rule—with an automatic **`±50%` median band fallback when `IQR <= 0`** so flat-price clusters still trim extreme outliers instead of collapsing the fence—and compute `P40` competitive fast-sell targets (with optional positive `anchor_cap_ratio` capping). Dispersion stability requires at least two comparable listings: **`n < 2` (`trimmed_count < 2`) receives `0` stability points** (`liquidity_score = 8`, `low_liquidity = True` under default `min_liquidity_score = 20`) so single-listing markets fail closed on the liquidity gate.
 
 ---
 

@@ -57,7 +57,7 @@ def _normalize_utc(dt: datetime) -> datetime:
 
 
 def _parse_inet_aton_part(part: str) -> int | None:
-    if not part:
+    if not part or not part.isascii() or "_" in part:
         return None
     try:
         if part.startswith(("0x", "0X")):
@@ -69,6 +69,21 @@ def _parse_inet_aton_part(part: str) -> int | None:
     except ValueError:
         return None
     return None
+
+
+def _is_malformed_ipv4_literal(host: str) -> bool:
+    parts = host.split(".")
+    if not (1 <= len(parts) <= 4):
+        return False
+    return all(
+        bool(p)
+        and p.isascii()
+        and (
+            p.isdigit()
+            or (len(p) > 2 and p.startswith("0x") and all(c in "0123456789abcdef" for c in p[2:]))
+        )
+        for p in parts
+    )
 
 
 def _parse_obfuscated_ipv4(host: str) -> ipaddress.IPv4Address | None:
@@ -115,11 +130,13 @@ def _is_forbidden_ip(ip: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
 
 
 def validate_public_http_url(url: str) -> str:
-    """Enforce SSRF boundaries on supplier URLs.
+    """Enforce offline, syntactic SSRF ingestion boundaries on supplier URLs.
 
     Accepts only HTTP(S) URLs with public hosts; rejects localhost, internal
-    suffixes (.local/.internal), credentials, control chars, obfuscated IPs,
-    and non-public/link-local/loopback/transition IP literals.
+    suffixes (.local/.internal), credentials, control chars, obfuscated IPv4
+    literals (octal/hex/integer/shorthand), and non-public/link-local/loopback/
+    transition IP literals. Does not perform DNS resolution; live HTTP fetchers
+    must enforce connect-time DNS resolution, IP pinning, and redirect re-checks.
     """
     if not isinstance(url, str) or not url or len(url) > 2048:
         raise ValueError(f"Invalid HTTP(S) URL: {url!r}")
@@ -147,12 +164,13 @@ def validate_public_http_url(url: str) -> str:
     if host in _INTERNAL_HOSTS or host.endswith(_INTERNAL_SUFFIXES):
         raise ValueError(f"Blocked internal hostname: {host!r}")
 
-    # shortcut: validates literal IPs and internal suffixes offline; resolve DNS per-socket before live HTTP fetches
+    # shortcut: offline syntactic check only; live HTTP fetchers must enforce connect-time DNS pinning
     ip: ipaddress.IPv4Address | ipaddress.IPv6Address | None = None
     try:
         ip = ipaddress.ip_address(host)
     except ValueError:
-        ip = _parse_obfuscated_ipv4(host)
+        if _parse_obfuscated_ipv4(host) is not None or _is_malformed_ipv4_literal(host):
+            raise ValueError(f"Blocked obfuscated IP literal: {host!r}") from None
 
     if ip is not None:
         if _is_forbidden_ip(ip):
@@ -160,7 +178,14 @@ def validate_public_http_url(url: str) -> str:
         return url
 
     labels = host.split(".")
-    if "." not in host or not _HOST_CHARS_RE.match(host) or "" in labels or labels[-1].isdigit():
+    if (
+        "." not in host
+        or not _HOST_CHARS_RE.match(host)
+        or "" in labels
+        or any(len(lbl) > 63 or lbl.startswith("-") or lbl.endswith("-") for lbl in labels)
+        or labels[-1].isdigit()
+        or labels[-1].startswith("0x")
+    ):
         raise ValueError(f"Blocked non-public or malformed hostname: {host!r}")
     return url
 
@@ -182,12 +207,15 @@ class ProductSnapshot(BaseModel):
     rating: float = Field(ge=0.0, le=5.0, default=4.5)
     recorded_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
-    @field_validator("sku", "title")
+    @field_validator("sku", "title", mode="before")
     @classmethod
-    def _check_non_blank(cls, value: str) -> str:
-        if not _ZERO_WIDTH_RE.sub("", value).strip():
+    def _check_non_blank(cls, value: object) -> object:
+        if not isinstance(value, str):
+            return value
+        cleaned = _ZERO_WIDTH_RE.sub("", value).strip()
+        if not cleaned:
             raise ValueError("Field must not be blank.")
-        return value
+        return cleaned
 
     @field_validator("supplier_url")
     @classmethod

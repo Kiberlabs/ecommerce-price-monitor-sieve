@@ -15,6 +15,8 @@ import pytest
 from pydantic import ValidationError
 
 from sieve_monitor import cli as cli_mod
+from sieve_monitor import models as models_mod
+from sieve_monitor import storage as storage_mod
 from sieve_monitor.cli import export_csv, load_catalog, main as cli_main
 from sieve_monitor.filter_engine import (
     compute_market_valuation,
@@ -24,7 +26,14 @@ from sieve_monitor.filter_engine import (
     run_sieve_batch,
     trim_outliers_iqr,
 )
-from sieve_monitor.models import FilterVerdict, MarketValuation, PriceAlert, ProductSnapshot, SieveConfig
+from sieve_monitor.models import (
+    FilterVerdict,
+    MarketValuation,
+    PriceAlert,
+    ProductSnapshot,
+    SieveConfig,
+    validate_public_http_url,
+)
 from sieve_monitor.storage import SnapshotStore
 
 
@@ -189,6 +198,8 @@ def test_ssrf_guard_blocks_obfuscated_and_transition_targets(bad_url: str) -> No
     [
         "https://supplier.example.eu:8443/products/SKU-1?v=1",
         "http://8.8.8.8/feed",
+        "https://[2606:4700:4700::1111]/feed",
+        "https://01.cdn.example.eu/feed",
     ],
 )
 def test_ssrf_guard_allows_valid_public_targets(good_url: str) -> None:
@@ -976,3 +987,196 @@ def test_nested_transaction_across_distinct_stores_fails_fast(tmp_path: Path) ->
         assert time.monotonic() - t0 < 1.0
         assert s1.get_previous_price("SKU-TX-1") == pytest.approx(50.0)
         assert s1.get_previous_price("SKU-TX-2") is None
+
+
+@pytest.mark.parametrize(
+    "obfuscated_url",
+    [
+        "http://0127.0.0.1/admin",
+        "http://010.0.0.1/",
+        "http://0172.016.0.1/",
+        "http://0x08080808/",
+        "http://0x08.0x08.0x08.0x08/",
+        "http://134744072/",
+        "http://8.1/",
+        "http://8.8.1/",
+    ],
+)
+def test_ssrf_guard_blocks_obfuscated_public_ipv4_cve_2021_29921(obfuscated_url: str) -> None:
+    with pytest.raises(ValueError, match="Blocked obfuscated IP literal"):
+        validate_public_http_url(obfuscated_url)
+    with pytest.raises(ValidationError):
+        _sample_product(supplier_url=obfuscated_url)
+
+
+@pytest.mark.parametrize(
+    "malformed_url",
+    [
+        "http://\u0668.\u0668.\u0668.\u0668/",
+        "http://\uff18.\uff18.\uff18.\uff18/",
+        "http://127.0.0.08/",
+        "http://10.0.0.09/",
+        "http://08.0.0.0x1/",
+        "http://127.0.0.0x100/",
+    ],
+)
+def test_ssrf_guard_blocks_unicode_digits_and_malformed_numeric_labels(malformed_url: str) -> None:
+    assert models_mod._parse_inet_aton_part("") is None
+    assert models_mod._parse_inet_aton_part("\u0668") is None
+    with pytest.raises(ValidationError):
+        _sample_product(supplier_url=malformed_url)
+
+
+def test_market_valuation_single_listing_low_liquidity_and_anchor_cap_ratio_bounds() -> None:
+    single = compute_market_valuation([199.0])
+    assert single.sample_count == 1
+    assert single.trimmed_count == 1
+    assert single.liquidity_score == 8
+    assert single.low_liquidity is True
+
+    four = compute_market_valuation([50.0, 75.0, 125.0, 200.0])
+    assert four.liquidity_score == 41
+    assert four.low_liquidity is False
+    assert four.liquidity_score > single.liquidity_score
+
+    for bad_ratio in (0.0, -0.25):
+        with pytest.raises(ValueError):
+            compute_market_valuation([50.0, 60.0], anchor_cap_eur=100.0, anchor_cap_ratio=bad_ratio)
+
+
+def test_storage_nested_savepoint_rollback_and_commit_fault_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+
+    db_file = tmp_path / "savepoint_commit.db"
+    with SnapshotStore(db_file) as store:
+        with store.transaction():
+            store.save_observation(_sample_product(sku="SKU-OUTER-1", supplier_price_eur=50.0))
+            with pytest.raises(RuntimeError, match="inner boom"):
+                with store.transaction():
+                    store.save_observation(_sample_product(sku="SKU-INNER-ROLLBACK", supplier_price_eur=60.0))
+                    raise RuntimeError("inner boom")
+            store.save_observation(_sample_product(sku="SKU-OUTER-2", supplier_price_eur=70.0))
+
+        assert store.get_previous_price("SKU-OUTER-1") == pytest.approx(50.0)
+        assert store.get_previous_price("SKU-INNER-ROLLBACK") is None
+        assert store.get_previous_price("SKU-OUTER-2") == pytest.approx(70.0)
+
+        real_conn = store._ensure_conn()
+        fail_once = {"armed": True}
+
+        class _CommitFaultConn:
+            def __init__(self, inner: sqlite3.Connection) -> None:
+                self._inner = inner
+
+            @property
+            def in_transaction(self) -> bool:
+                return self._inner.in_transaction
+
+            def execute(self, sql: str, *args: object, **kwargs: object) -> sqlite3.Cursor:
+                if sql.strip().upper().startswith("COMMIT") and fail_once["armed"]:
+                    fail_once["armed"] = False
+                    raise sqlite3.OperationalError("simulated commit I/O failure")
+                return self._inner.execute(sql, *args, **kwargs)
+
+        proxy = _CommitFaultConn(real_conn)
+        monkeypatch.setattr(store, "_ensure_conn", lambda: proxy)
+
+        with pytest.raises(sqlite3.OperationalError, match="simulated commit"):
+            store.save_observation(_sample_product(sku="SKU-COMMIT-FAIL", supplier_price_eur=90.0))
+
+        monkeypatch.undo()
+        assert store._ensure_conn().in_transaction is False
+        assert store.get_previous_price("SKU-COMMIT-FAIL") is None
+
+        # Connection must remain usable after failed COMMIT without transaction poisoning
+        store.save_observation(_sample_product(sku="SKU-AFTER-FAULT", supplier_price_eur=85.0))
+        assert store.get_previous_price("SKU-AFTER-FAULT") == pytest.approx(85.0)
+
+
+def test_storage_bounded_retry_deadline_synchronous_normal_and_path_locks_eviction(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+
+    db_file = tmp_path / "deadline_sync.db"
+    with SnapshotStore(db_file) as store:
+        assert store._ensure_conn().execute("PRAGMA synchronous;").fetchone()[0] == 1
+        # Dropping and recreating the connection must still apply PRAGMA synchronous=NORMAL
+        store._drop_conn()
+        assert store._ensure_conn().execute("PRAGMA synchronous;").fetchone()[0] == 1
+
+        # Retry loop must stop once the monotonic 5.0s deadline elapses (no 20x5s stacking)
+        attempts = 0
+        clock = [100.0]
+
+        class _LockedConn:
+            in_transaction = False
+
+            def execute(self, sql: str, *args: object, **kwargs: object) -> object:
+                nonlocal attempts
+                if sql.strip().upper().startswith("BEGIN"):
+                    attempts += 1
+                    clock[0] += 5.0
+                    raise sqlite3.OperationalError("database is locked")
+                raise AssertionError(f"Unexpected SQL: {sql}")
+
+        monkeypatch.setattr(storage_mod.time, "monotonic", lambda: clock[0])
+        monkeypatch.setattr(store, "_ensure_conn", lambda: _LockedConn())
+        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+            with store.transaction():
+                pass
+        assert attempts == 1
+
+        # _init_schema() must also respect the single 5.0s monotonic deadline
+        init_attempts = 0
+
+        class _InitLockedConn:
+            def execute(self, sql: str, *args: object, **kwargs: object) -> object:
+                nonlocal init_attempts
+                init_attempts += 1
+                clock[0] += 5.0
+                raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(store, "_ensure_conn", lambda: _InitLockedConn())
+        with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+            store._init_schema()
+        assert init_attempts == 1
+        monkeypatch.undo()
+
+    # Ephemeral DB paths must be evicted from _PATH_LOCKS once SnapshotStore instances are GC'd
+    ephemeral_db = tmp_path / "ephemeral_evict.db"
+    ephemeral_key = ephemeral_db.resolve()
+
+    def _use_ephemeral() -> None:
+        with SnapshotStore(ephemeral_db) as s:
+            assert ephemeral_key in storage_mod._PATH_LOCKS
+            s.save_observation(_sample_product(sku="SKU-EPH"))
+
+    _use_ephemeral()
+    gc.collect()
+    assert ephemeral_key not in storage_mod._PATH_LOCKS
+
+
+def test_sku_normalization_shares_sqlite_history_and_validates_cleaned_bounds(tmp_path: Path) -> None:
+    db_file = tmp_path / "sku_norm.db"
+    cfg = SieveConfig(price_drop_alert_pct=0.10)
+
+    clean = _sample_product(sku="KB-DOCK-TB4", supplier_price_eur=100.0)
+    noisy = _sample_product(sku="  KB-DOCK-TB4\u200b  ", supplier_price_eur=80.0)
+    assert noisy.sku == "KB-DOCK-TB4"
+
+    with SnapshotStore(db_file) as store:
+        first = run_sieve_batch([clean], store, cfg)
+        assert first[0].price_alert is None
+        second = run_sieve_batch([noisy], store, cfg)
+        assert second[0].price_alert is not None
+        assert second[0].price_alert.sku == "KB-DOCK-TB4"
+        assert second[0].price_alert.drop_pct == pytest.approx(0.20)
+
+    # Bounds are validated on the cleaned string
+    max_ok = _sample_product(sku=f"  {'A' * 64}\u200b ")
+    assert len(max_ok.sku) == 64
+    with pytest.raises(ValidationError):
+        _sample_product(sku=f"  {'A' * 65}  ")

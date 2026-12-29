@@ -125,8 +125,8 @@ def compute_market_valuation(
     """Compute IQR-trimmed median, P40 fast-sell target, and 0-100 market liquidity score."""
     if isinstance(min_liquidity_score, bool):
         raise ValueError(f"Boolean value is not valid for min_liquidity_score: {min_liquidity_score!r}")
-    if isinstance(anchor_cap_ratio, bool) or not math.isfinite(anchor_cap_ratio):
-        raise ValueError(f"Non-finite anchor_cap_ratio: {anchor_cap_ratio!r}")
+    if isinstance(anchor_cap_ratio, bool) or not math.isfinite(anchor_cap_ratio) or anchor_cap_ratio <= 0.0:
+        raise ValueError(f"anchor_cap_ratio must be a finite positive number: {anchor_cap_ratio!r}")
     if anchor_cap_eur is not None and (isinstance(anchor_cap_eur, bool) or not math.isfinite(anchor_cap_eur)):
         raise ValueError(f"Non-finite anchor_cap_eur: {anchor_cap_eur!r}")
 
@@ -179,9 +179,9 @@ def compute_market_valuation(
     if anchor_cap_eur is not None and anchor_cap_eur > 0.0:
         fast_p40 = round(min(fast_p40, anchor_cap_eur * anchor_cap_ratio), 2)
 
-    # Density rewards active comparable depth; tight IQR spread rewards predictable market pricing
+    # Density rewards active comparable depth; dispersion stability requires >= 2 comparable listings
     density_pts = min(65.0, trimmed_count * 8.0)
-    stability_pts = max(0.0, 35.0 * (1.0 - min(1.0, spread_ratio)))
+    stability_pts = 0.0 if trimmed_count < 2 else max(0.0, 35.0 * (1.0 - min(1.0, spread_ratio)))
     liquidity = int(round(min(100.0, density_pts + stability_pts)))
     return MarketValuation(
         sample_count=sample_count,
