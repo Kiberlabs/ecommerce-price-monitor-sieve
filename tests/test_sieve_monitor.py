@@ -1180,3 +1180,21 @@ def test_sku_normalization_shares_sqlite_history_and_validates_cleaned_bounds(tm
     assert len(max_ok.sku) == 64
     with pytest.raises(ValidationError):
         _sample_product(sku=f"  {'A' * 65}  ")
+
+
+def test_ssrf_guard_enforces_rfc1035_max_fqdn_length() -> None:
+    fqdn_253 = f"{'a' * 63}.{'b' * 63}.{'c' * 63}.{'d' * 58}.eu"
+    fqdn_254 = f"{'a' * 63}.{'b' * 63}.{'c' * 63}.{'d' * 59}.eu"
+    assert len(fqdn_253) == 253
+    assert len(fqdn_254) == 254
+
+    ok_url = f"https://{fqdn_253}/feed"
+    ok_trailing_dot = f"https://{fqdn_253}./feed"
+    assert validate_public_http_url(ok_url) == ok_url
+    assert validate_public_http_url(ok_trailing_dot) == ok_trailing_dot
+
+    for bad_host in (fqdn_254, f"{fqdn_254}."):
+        with pytest.raises(ValueError, match="malformed hostname"):
+            validate_public_http_url(f"https://{bad_host}/feed")
+        with pytest.raises(ValidationError):
+            _sample_product(supplier_url=f"https://{bad_host}/feed")

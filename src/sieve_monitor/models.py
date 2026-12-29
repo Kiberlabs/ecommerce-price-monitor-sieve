@@ -179,7 +179,8 @@ def validate_public_http_url(url: str) -> str:
 
     labels = host.split(".")
     if (
-        "." not in host
+        len(host) > 253
+        or "." not in host
         or not _HOST_CHARS_RE.match(host)
         or "" in labels
         or any(len(lbl) > 63 or lbl.startswith("-") or lbl.endswith("-") for lbl in labels)

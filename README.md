@@ -44,12 +44,11 @@ flowchart LR
 # 1. Run the automated test suite
 python -m pytest -v
 
-# 2. Evaluate the sample B2B supplier catalog and export ranked CSV + JSON
+# 2. Evaluate the sample B2B supplier catalog and export ranked CSV (add --json for JSON stdout)
 PYTHONPATH=src python -m sieve_monitor run \
   --input data/sample_catalog.json \
   --db data/monitor.db \
-  --csv-out data/output_ranked.csv \
-  --json
+  --csv-out data/output_ranked.csv
 ```
 
 ### Sample Output
